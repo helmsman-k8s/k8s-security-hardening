@@ -1,0 +1,6 @@
+# check	project	reason
+# Read by scripts/06-kube-bench-after.sh when generating kube-bench-diff.md.
+# A check left failing WITH a stated reason is a decision. One left failing
+# without one is an oversight, and a reader cannot tell them apart.
+1.3.7	Project 2	Deliberate. kube-controller-manager binds to the WireGuard address 10.10.0.1 instead of 127.0.0.1 so Prometheus, which runs as a pod, can scrape it. On loopback the target is permanently DOWN and KubeControllerManagerDown fires continuously. 0.0.0.0 was rejected because every node's only interface carries a public IP. The overlay address satisfies the intent of the check, which is that the port not be reachable from outside the cluster.
+1.4.2	Project 2	Deliberate, identical reasoning to 1.3.7, for kube-scheduler.

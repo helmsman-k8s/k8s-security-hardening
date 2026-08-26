@@ -1,0 +1,116 @@
+# The CloudNativePG operator.
+#
+# The dependency worth understanding before applying this: the operator serves a
+# validating and mutating admission webhook on 9443, and the API SERVER calls
+# it. If that ingress is blocked, every write to a CloudNativePG Cluster object
+# fails with a webhook timeout, and because the webhook also guards the operator
+# reconciling its own resources, the database becomes unmanageable while
+# continuing to run perfectly. It looks like Argo CD breaking, not networking.
+#
+# The API server runs in the host network on the control plane, so its calls
+# arrive from a node address rather than from any pod.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: cnpg-system
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: cnpg-system
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: operator-ingress
+  namespace: cnpg-system
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    # The admission webhook, called by the API server from the node network.
+    - from:
+        # @NODE_PEERS@
+      ports:
+        - protocol: TCP
+          port: 9443
+    # Prometheus scraping the operator's metrics.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - protocol: TCP
+          port: 8080
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: operator-egress
+  namespace: cnpg-system
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    # The API server, which is most of what an operator does.
+    - to:
+        - ipBlock:
+            cidr: 10.96.0.1/32
+      ports:
+        - protocol: TCP
+          port: 443
+    - to:
+        - ipBlock:
+            cidr: 10.10.0.0/24
+      ports:
+        - protocol: TCP
+          port: 6443
+
+    # The instance managers it supervises. 8000 is the status endpoint the
+    # operator polls to decide who is primary; 5432 is used when it needs to
+    # query an instance directly.
+    #
+    # This is matched to the corresponding ingress allow in reader.yaml. Both
+    # sides are required: egress here and ingress there. Writing only one is a
+    # frequent and confusing mistake, because the direction that IS allowed
+    # makes it look partly working.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: reader
+          podSelector:
+            matchLabels:
+              cnpg.io/cluster: reader-db
+      ports:
+        - protocol: TCP
+          port: 8000
+        - protocol: TCP
+          port: 5432

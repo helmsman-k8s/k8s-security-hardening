@@ -1,0 +1,91 @@
+# Headlamp: a dashboard that talks to the API server and nothing else.
+#
+# Ports are the CONTAINER ports, not the Service ports. NetworkPolicy is
+# evaluated after kube-proxy has rewritten the destination, so a rule naming
+# port 80 here would match nothing: the packet arriving at the pod is addressed
+# to 4466. This is the single most common reason a policy that reads correctly
+# blocks everything.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: headlamp
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: headlamp
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+---
+# Reachable only from the node network, which is how the SSH tunnel arrives.
+# Nothing published this, and no other pod has any reason to talk to it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: headlamp-ingress
+  namespace: headlamp
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: headlamp
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        # @NODE_PEERS@
+      ports:
+        - protocol: TCP
+          port: 4466
+
+---
+# The API server, and nothing else. Headlamp's entire function is reading the
+# Kubernetes API as its read-only ServiceAccount, so this is the complete list
+# of destinations it legitimately needs.
+#
+# Both API addresses are required: kube-proxy rewrites 10.96.0.1:443 to the real
+# endpoint on the node before the policy is evaluated, so allowing only the
+# Service address drops the traffic after translation.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: headlamp-egress
+  namespace: headlamp
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: headlamp
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 10.96.0.1/32
+      ports:
+        - protocol: TCP
+          port: 443
+    - to:
+        - ipBlock:
+            cidr: 10.10.0.0/24
+      ports:
+        - protocol: TCP
+          port: 6443

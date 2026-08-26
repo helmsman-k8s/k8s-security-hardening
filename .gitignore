@@ -1,0 +1,37 @@
+# Real inventory: node addresses and account names
+inventory.env
+
+# Cluster credentials
+kubeconfig
+admin.conf
+
+# Static pod manifests and kubelet configs pulled off the nodes before editing.
+# These are the rollback, and they contain certificate paths and cluster
+# topology. Kept locally, never published.
+backups/
+
+# ENCRYPTION KEYS. The EncryptionConfiguration for etcd contains a raw AES key
+# in base64. Anyone holding it can decrypt every Secret in an etcd backup, so a
+# committed one is a total compromise of every credential in the cluster,
+# permanently, including ones rotated afterwards if the backup predates them.
+#
+# 03-encryption.sh generates the key, writes it straight to the control plane
+# over SSH and never puts it in this directory. These rules exist so that a
+# careless `cp` on a tired evening cannot become a published key.
+encryption-config.yaml
+*encryption-config*
+manifests/encryption/*.generated.yaml
+*.enc.yaml
+
+# Generated certificates and keys
+config/secrets/
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Logs and scratch
+*.log
+*.bak
+*.tmp
+.DS_Store

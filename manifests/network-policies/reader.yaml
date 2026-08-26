@@ -1,0 +1,255 @@
+# NetworkPolicies for the application namespace.
+#
+# Read this file as a whole: NetworkPolicies are additive and there is no deny
+# rule. Once any policy selects a pod for a direction, that direction is denied
+# by default for that pod and only the union of every matching policy's rules is
+# allowed. So the first policy below turns everything off, and each one after it
+# turns one specific thing back on.
+#
+# The two mistakes this file is written to avoid:
+#
+#   * A policy whose selector matches nothing is not an error. It is created
+#     successfully, reports nothing wrong, and allows nothing. That is why
+#     04-network-policies.sh tests real traffic rather than reading this file.
+#   * Envoy Gateway runs with hostNetwork, so its packets arrive carrying the
+#     NODE address, not a pod address. A namespaceSelector or podSelector for
+#     envoy-gateway-system can never match them. The allow has to be an ipBlock
+#     over the node range, and the same is true of the SSH tunnel, which reaches
+#     ClusterIPs from the control plane's host network.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: reader
+spec:
+  # Empty podSelector means every pod in the namespace.
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  # No ingress or egress rules at all: nothing in, nothing out, until something
+  # below allows it.
+
+---
+# DNS, for every pod in the namespace.
+#
+# This is the allow people forget, and its absence is the single most confusing
+# NetworkPolicy failure: the application does not report a network error, it
+# reports that it cannot resolve a hostname, which reads like a DNS problem
+# rather than a firewall problem. Everything appears to hang for five seconds
+# and then fail.
+#
+# Both UDP and TCP: DNS falls back to TCP for responses over 512 bytes, and
+# leaving TCP out produces failures only for large answers.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: reader
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+---
+# Who may reach the application.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: miniflux-ingress
+  namespace: reader
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: miniflux
+  policyTypes: [Ingress]
+  ingress:
+    # The gateway, and the SSH tunnel, both of which arrive as node addresses.
+    #
+    # This is looser than it looks like it should be: it permits anything on the
+    # node network to reach the app on 8080, not only Envoy. On a cluster where
+    # workloads run with hostNetwork there is no way to distinguish them at the
+    # IP layer, so this is the honest limit of what NetworkPolicy can express
+    # here. Narrowing it further would need the gateway to stop using
+    # hostNetwork, which Project 1 chose deliberately because there is no
+    # load balancer in front of these nodes.
+    - from:
+        # @NODE_PEERS@
+      ports:
+        - protocol: TCP
+          port: 8080
+
+    # Prometheus scraping /metrics. Same port as the application traffic here,
+    # because Miniflux serves metrics on its main listener guarded by
+    # METRICS_ALLOWED_NETWORKS rather than on a separate port.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - protocol: TCP
+          port: 8080
+
+---
+# Where the application may go.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: miniflux-egress
+  namespace: reader
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: miniflux
+  policyTypes: [Egress]
+  egress:
+    # Its database. Note this selects the pods, not the Service: NetworkPolicy
+    # operates on pod addresses after kube-proxy has already rewritten the
+    # destination, so a rule naming a Service would match nothing.
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: reader-db
+      ports:
+        - protocol: TCP
+          port: 5432
+
+    # The public internet, because this is a feed reader and fetching feeds is
+    # the entire point. Everything inside the cluster is excluded, so a
+    # compromised Miniflux can talk to the internet but cannot use this rule to
+    # reach another namespace, the node network, or the API server.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.244.0.0/16    # pods
+              - 10.96.0.0/12     # services
+              - 10.10.0.0/24     # nodes, overlay
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443
+
+---
+# Who may reach the database.
+#
+# This is the rule the whole project is for. Before it, every pod in the cluster
+# could open a connection to PostgreSQL on 5432 and try credentials against it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: database-ingress
+  namespace: reader
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: reader-db
+  policyTypes: [Ingress]
+  ingress:
+    # The application.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: miniflux
+      ports:
+        - protocol: TCP
+          port: 5432
+
+    # The other instance, for streaming replication. Without this the replica
+    # cannot connect to the primary, falls behind, and CloudNativePG reports the
+    # cluster as unhealthy some minutes later with no obvious cause.
+    - from:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: reader-db
+      ports:
+        - protocol: TCP
+          port: 5432
+
+    # The CloudNativePG operator, which polls each instance's status endpoint to
+    # decide who is primary and whether a failover is needed. Block this and the
+    # operator loses sight of the cluster.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cnpg-system
+      ports:
+        - protocol: TCP
+          port: 8000
+
+    # Prometheus, for the CNPG exporter.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - protocol: TCP
+          port: 9187
+
+    # The kubelet running probes arrives from the node address.
+    - from:
+        # @NODE_PEERS@
+      ports:
+        - protocol: TCP
+          port: 8000
+
+---
+# Where the database may go.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: database-egress
+  namespace: reader
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: reader-db
+  policyTypes: [Egress]
+  egress:
+    # The other instance, for replication.
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: reader-db
+      ports:
+        - protocol: TCP
+          port: 5432
+
+    # The Kubernetes API. Each CloudNativePG instance runs an instance manager
+    # that watches the Cluster object and updates its own status, so an instance
+    # that cannot reach the API server cannot participate in a failover.
+    #
+    # Both addresses are needed: the in-cluster Service address, and the real
+    # endpoint behind it. kube-proxy rewrites the destination to the latter
+    # before the policy is evaluated, so allowing only 10.96.0.1 would drop the
+    # traffic after translation.
+    - to:
+        - ipBlock:
+            cidr: 10.96.0.1/32
+      ports:
+        - protocol: TCP
+          port: 443
+    - to:
+        - ipBlock:
+            cidr: 10.10.0.0/24
+      ports:
+        - protocol: TCP
+          port: 6443

@@ -1,0 +1,124 @@
+# cert-manager.
+#
+# Two ingress dependencies, both from the API server on the node network:
+#   10250  the validating/mutating webhook. Blocked, and every Certificate,
+#          Issuer and CertificateRequest write fails with a webhook timeout.
+#   9402   metrics, scraped by Prometheus.
+#
+# Egress needs the internet on 443 for ACME. That is a real hole and worth being
+# deliberate about: a compromised cert-manager can reach any host on the
+# internet over HTTPS. It cannot be narrowed to Let's Encrypt by IP, because
+# ACME endpoints sit behind CDNs whose addresses change. The alternative is
+# an egress proxy, which is more machinery than this cluster justifies.
+#
+# Port 80 egress is for the HTTP-01 self check: before telling the ACME server
+# to validate, cert-manager fetches the challenge URL itself to confirm it is
+# actually being served. Without this the check fails and the certificate is
+# never requested, with an error that talks about propagation rather than
+# networking.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: cert-manager
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: cert-manager
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cert-manager-ingress
+  namespace: cert-manager
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        # @NODE_PEERS@
+      ports:
+        - protocol: TCP
+          port: 10250
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - protocol: TCP
+          port: 9402
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cert-manager-egress
+  namespace: cert-manager
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    # The API server.
+    - to:
+        - ipBlock:
+            cidr: 10.96.0.1/32
+      ports:
+        - protocol: TCP
+          port: 443
+    - to:
+        - ipBlock:
+            cidr: 10.10.0.0/24
+      ports:
+        - protocol: TCP
+          port: 6443
+
+    # ACME, and the HTTP-01 self check. Cluster ranges excluded so this rule
+    # cannot be used to reach another namespace.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.244.0.0/16
+              - 10.96.0.0/12
+              - 10.10.0.0/24
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 80
+
+    # The self check again, for the case where the challenge is served by the
+    # gateway on this cluster's own nodes rather than reached from outside.
+    - to:
+        - ipBlock:
+            cidr: 10.10.0.0/24
+      ports:
+        - protocol: TCP
+          port: 80

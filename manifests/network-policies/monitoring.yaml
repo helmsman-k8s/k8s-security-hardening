@@ -1,0 +1,120 @@
+# The observability stack.
+#
+# Be honest about what this achieves, because it is asymmetric.
+#
+# EGRESS is barely constrained, and cannot be. Prometheus scrapes every
+# namespace and every kubelet by design, so any rule tight enough to be
+# interesting would break the thing it protects. What IS achieved: egress is
+# confined to the cluster and the node network, with no route to the internet.
+# A compromised Grafana can read every metric in the cluster and cannot ship
+# them anywhere. That is a smaller win than "Prometheus is locked down" and it
+# is the true one.
+#
+# INGRESS is where the value is. Grafana, Prometheus and Alertmanager are
+# unauthenticated or weakly authenticated web UIs holding a complete map of the
+# cluster, and before this any pod could reach all three. Now only the node
+# network can, which is the SSH tunnel, plus the components inside this
+# namespace that legitimately talk to each other.
+#
+# If Alertmanager ever needs to notify Slack or email, that requires an explicit
+# egress rule for it alone. Adding one is a deliberate decision to allow
+# exfiltration through a specific path, which is the right way to make it.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: monitoring
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: monitoring
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: monitoring-ingress
+  namespace: monitoring
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    # The SSH tunnel, and the kubelet running probes. Both arrive as node
+    # addresses. Ports are container ports: Grafana listens on 3000 even though
+    # its Service is 80.
+    - from:
+        # @NODE_PEERS@
+      ports:
+        - protocol: TCP
+          port: 3000      # grafana
+        - protocol: TCP
+          port: 9090      # prometheus
+        - protocol: TCP
+          port: 9093      # alertmanager
+        - protocol: TCP
+          port: 8080      # kube-state-metrics, config reloaders
+        - protocol: TCP
+          port: 9100      # node exporter
+        - protocol: TCP
+          port: 10250     # operator webhook
+
+    # Everything inside this namespace: Grafana queries Prometheus, Prometheus
+    # notifies Alertmanager, Alertmanager instances gossip on 9094.
+    - from:
+        - podSelector: {}
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: monitoring-egress
+  namespace: monitoring
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    # Scraping: every pod in every namespace. Unavoidable for a metrics system,
+    # and stated plainly rather than dressed up.
+    - to:
+        - namespaceSelector: {}
+
+    # The nodes: kubelet metrics on 10250, cAdvisor, node-exporter on 9100, and
+    # the API server on 6443. Also covers scraping anything running with
+    # hostNetwork, which a namespaceSelector cannot match.
+    - to:
+        - ipBlock:
+            cidr: 10.10.0.0/24
+
+    # The API server through its Service address.
+    - to:
+        - ipBlock:
+            cidr: 10.96.0.1/32
+      ports:
+        - protocol: TCP
+          port: 443
+
+    # Deliberately absent: any rule permitting 0.0.0.0/0. This namespace has no
+    # route off the cluster.
